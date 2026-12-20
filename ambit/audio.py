@@ -48,6 +48,7 @@ class InferenceResult:
     task: str
     prompt: str
     seed: int
+    spatial_decoder: dict | None = None
 
     def save(self, path):
         audio = validate_foa(self.audio)
@@ -62,6 +63,7 @@ class InferenceResult:
                     "channel_order": "WYZX",
                     "normalization": "SN3D",
                     "sceneplan": self.sceneplan,
+                    **({"spatial_decoder": self.spatial_decoder} if self.spatial_decoder else {}),
                 },
                 ensure_ascii=False,
                 indent=2,

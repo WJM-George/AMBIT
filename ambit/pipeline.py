@@ -9,6 +9,8 @@ from safetensors.torch import load_file
 from transformers import AutoModel
 from .audio import InferenceResult, SAMPLE_RATE, validate_foa
 from .bundle import Bundle, read_json, validate_request, validate_sampling
+from .geometry import AngleReadout
+from .spatial import decode_foa
 from ._runtime.models.factory import create_model_from_config
 from ._runtime.models.editing_ar import ScenePlanTransfusionEditingAR
 from ._runtime.models.editing_structure import SourceStructure, SlotPlanAdapter, ar_forward
@@ -140,6 +142,7 @@ class UnifiedPipeline:
     def _plan(self, task, prompt, source, mask, duration):
         m = self.model
         tokens = [int(m.codec.bos_id)]
+        readout = AngleReadout(m.codec)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             context = m.instruction_context(task, [prompt], self.device)
             features = None if task == 0 else m.ar.source_clap_model.source_features(source, mask)
@@ -165,14 +168,20 @@ class UnifiedPipeline:
                     )[0, -1]
                     permitted = torch.tensor(allowed, device=self.device)
                     selected = int(permitted[logits[permitted].argmax()])
+                    readout.collect(tokens, allowed, logits, selected)
                 tokens.append(selected)
                 if selected == m.codec.eos_id:
-                    plan = m.codec.decode(tokens, sample_id="generated" if task == 0 else "edited")
-                    return (
-                        _align_decoded_sceneplan_to_audio_duration(plan, duration)
-                        if duration is not None
-                        else plan
-                    )
+                    name = "generated" if task == 0 else "edited"
+
+                    def decode(ids):
+                        plan = m.codec.decode(ids, sample_id=name)
+                        if duration is not None:
+                            return _align_decoded_sceneplan_to_audio_duration(plan, duration)
+                        return plan
+
+                    # Only the original plan conditions the renderer.
+                    proposal = decode(readout.apply(tokens))
+                    return decode(tokens), proposal
         raise RuntimeError("AR did not complete a ScenePlan within 1024 tokens")
 
     @torch.inference_mode()
@@ -195,7 +204,7 @@ class UnifiedPipeline:
                 model_num_samples=[audio.shape[1]],
                 vae_seeds=[seed],
             )
-        plan = self._plan(task, prompt, source, mask, duration)
+        plan, proposal = self._plan(task, prompt, source, mask, duration)
         n = round(plan["duration_sec"] * SAMPLE_RATE)
         frames = math.ceil(n / 1024)
         if not 0 < frames <= 648:
@@ -255,8 +264,9 @@ class UnifiedPipeline:
                     delta = torch.full_like(t, -1.0 / steps)
                     latent = latent + velocity.float() * delta
         audio = self.vae.decode(latent.float())[0, :, :n].float().cpu().numpy()
+        audio, decoder = decode_foa(audio, plan, proposal, source=source_audio)
         return InferenceResult(
-            validate_foa(audio), plan, "editing" if task else "generation", prompt, seed
+            audio, plan, "editing" if task else "generation", prompt, seed, decoder
         )
 
     def generate(self, prompt, *, seed=42, steps=None, cfg_scale=None):
